@@ -321,7 +321,7 @@ body{font-family:var(--font);background:var(--gray1);color:var(--gray9);min-heig
   <div class="header-right">
     <div class="hdr-date" id="clock-date"></div>
     <button class="btn btn-ghost btn-sm" onclick="openModal('sync-modal')" title="Export/Import data between devices" style="font-size:12px;display:none;">📤 Sync</button>
-    <div id="fb-status" style="font-size:11px;color:var(--gray5);display:flex;align-items:center;gap:4px;"><span id="fb-dot" style="width:7px;height:7px;border-radius:50%;background:var(--gray4);display:inline-block;"></span><span id="fb-text">connecting…</span></div>
+    <div id="fb-status" style="font-size:11px;color:var(--gray5);display:flex;align-items:center;gap:4px;"><span id="fb-dot" style="width:7px;height:7px;border-radius:50%;background:var(--gray4);display:inline-block;"></span><span id="fb-text">connecting…</span><span id="sv-ver" style="color:var(--gray6);">· Dec 6 version</span></div>
     <div class="hdr-user" onclick="toggleDrawer()">
       <div class="u-av" id="hdr-av">?</div>
       <div class="u-nm" id="hdr-nm">Select User</div>
@@ -384,6 +384,8 @@ body{font-family:var(--font);background:var(--gray1);color:var(--gray9);min-heig
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button class="btn btn-scan" onclick="openScanModal()">📷 Scan Box Photo</button>
       <button class="btn btn-primary" onclick="openAddModal()">+ Add Manually</button>
+      <button class="btn btn-ghost" id="import-csv-btn" onclick="pickCSV()" title="Add pairs from a CSV file">📥 Import CSV</button>
+      <input type="file" id="csv-file" accept=".csv,text/csv" style="display:none;" onchange="importCSVFile(this)" />
     </div>
   </div>
   <!-- Filter bar -->
@@ -869,6 +871,8 @@ function setFbStatus(state){
   if(state==='live'){dot.style.background='#16a34a';txt.textContent='synced';}
   else if(state==='saving'){dot.style.background='#f59e0b';txt.textContent='saving…';}
   else if(state==='offline'){dot.style.background='#6c757d';txt.textContent='offline';}
+  else if(state==='waiting'){dot.style.background='#f59e0b';txt.textContent='loading cloud…';}
+  else if(state==='local'){dot.style.background='#6c757d';txt.textContent='not synced yet';}
   else{dot.style.background='#dc2626';txt.textContent='sync error';}
 }
 const PLATS={stockx:{name:'StockX',fee:0.125,color:'#00b894',lbl:'SX'},goat:{name:'GOAT',fee:0.124,color:'#4c8fc9',lbl:'GT'},flightclub:{name:'Flight Club',fee:0.23,color:'#b8860b',lbl:'FC'},ebay:{name:'eBay',fee:0.159,color:'#9b59b6',lbl:'EB'}};
@@ -896,15 +900,50 @@ function guessRelease(name){const n=(name||'').toLowerCase();for(const r of RELD
 let users=[],curId=null,hChart=null,timeRange=30,scanQ=[],scanRes=[],camStream=null,camSnaps=[],selColor='#1a56db';
 
 function gs(){return JSON.parse(localStorage.getItem('sv2')||'null')||{users:[],curId:null};}
+// cloudReady turns true only after the server's copy of solevault/data has been read.
+// Until then nothing is written to the cloud, so a new or cleared browser can never
+// overwrite the real inventory (this is what replaced it with starter pairs on Dec 4, 2026).
+let cloudReady=false;
 function ss(){
   const now=new Date().toISOString();
   localStorage.setItem('sv2',JSON.stringify({users,curId,updatedAt:now}));
-  if(db){
-    setFbStatus('saving');
-    db.collection('solevault').doc('data').set({users,curId,updatedAt:now})
-      .then(()=>setFbStatus('live'))
-      .catch(e=>{console.warn('Firebase save failed',e);setFbStatus('error');});
-  }
+  pushCloud(now);
+}
+function pushCloud(now){
+  if(!db)return;
+  if(!cloudReady){setFbStatus('local');return;}
+  if(starterOnly(users)){console.warn('SoleVault: not syncing, only starter pairs here');return;}
+  setFbStatus('saving');
+  db.collection('solevault').doc('data').set({users,curId,updatedAt:now})
+    .then(()=>setFbStatus('live'))
+    .catch(e=>{console.warn('Firebase save failed',e);setFbStatus('error');});
+}
+// Starter pairs are the 5 sample pairs (SEED) the app used to add on a new browser.
+function skuNorm(x){return String(x||'').toUpperCase().replace(/[^A-Z0-9]/g,'');}
+function pairKey(sh){const k=skuNorm(sh.sku);return(k||'NOSKU:'+String(sh.name||'').toLowerCase())+'|'+Number(sh.size);}
+function isStarter(sh){return SEED.some(s=>skuNorm(s.sku)===skuNorm(sh.sku)&&Number(s.size)===Number(sh.size)&&s.name===sh.name);}
+function starterOnly(us){
+  const all=(us||[]).flatMap(u=>u.inventory||[]),sold=(us||[]).flatMap(u=>u.sold||[]);
+  return all.length>0&&sold.length===0&&all.every(isStarter);
+}
+function hasPairs(us){return(us||[]).some(u=>(u.inventory||[]).length||(u.sold||[]).length);}
+// Before the cloud copy replaces this browser's copy, keep this browser's copy as a backup
+// (localStorage keys sv2_backup_<time>, newest 3 kept) unless it is empty, starter-only or the same.
+function backupLocal(cloudUsers){
+  try{
+    const local=gs();
+    if(!hasPairs(local.users)||starterOnly(local.users))return;
+    if(JSON.stringify(local.users)===JSON.stringify(cloudUsers||[]))return;
+    localStorage.setItem('sv2_backup_'+Date.now(),JSON.stringify(local));
+    const keys=Object.keys(localStorage).filter(k=>k.startsWith('sv2_backup_')).sort();
+    while(keys.length>3)localStorage.removeItem(keys.shift());
+  }catch(e){console.warn('SoleVault: backup of this browser\'s copy failed',e);}
+}
+function adoptCloud(data){
+  users=data.users||users;
+  curId=data.curId&&users.some(u=>u.id===data.curId)?data.curId:(users.some(u=>u.id===curId)?curId:(users[0]||{}).id||null);
+  localStorage.setItem('sv2',JSON.stringify({users,curId,updatedAt:data.updatedAt}));
+  renderDrawer();updateHdr();renderAll();
 }
 function cu(){return users.find(u=>u.id===curId)||null;}
 function inv(){return(cu()||{}).inventory||[];}
@@ -931,8 +970,10 @@ function initApp(){
   if(store.users&&store.users.length){users=store.users;curId=store.curId||users[0].id;}
   else{
     const oldInv=JSON.parse(localStorage.getItem('solevault_inv')||'null');
-    users=[{id:'u_default',name:'My Collection',color:'#1a56db',inventory:oldInv||SEED,sold:[],targets:[]}];
-    curId='u_default';ss();
+    // No starter pairs and no save here: the cloud copy loads below.
+    users=[{id:'u_default',name:'My Collection',color:'#1a56db',inventory:oldInv||[],sold:[],targets:[]}];
+    curId='u_default';
+    if(oldInv&&oldInv.length)ss();
   }
   // Auto-migrate old format
   const oldData=JSON.parse(localStorage.getItem('solevault_inv')||'null');
@@ -946,26 +987,29 @@ function initApp(){
 
   // Connect to Firebase and set up real-time listener
   if(db){
-    setFbStatus('saving');
-    db.collection('solevault').doc('data').onSnapshot(doc=>{
+    setFbStatus('waiting');
+    db.collection('solevault').doc('data').onSnapshot({includeMetadataChanges:true},doc=>{
+      const md=doc.metadata;
+      if(md.hasPendingWrites)return; // this device's own save, not yet confirmed
+      if(md.fromCache){if(!cloudReady)setFbStatus('waiting');return;} // only the server's copy counts
+      if(!cloudReady){
+        // First answer from the server: the cloud copy wins over this browser's copy.
+        if(doc.exists){const data=doc.data();backupLocal(data.users);cloudReady=true;adoptCloud(data);}
+        else{
+          // The cloud has no copy at all: only now may this browser's pairs go up, never starter pairs.
+          cloudReady=true;
+          if(hasPairs(users)&&!starterOnly(users))ss();
+        }
+        setFbStatus('live');return;
+      }
       if(doc.exists){
         const data=doc.data();
-        // Only update if Firebase data is newer than what we have
+        // After loading, take changes made on other devices when they are newer
         const fbTime=new Date(data.updatedAt||0).getTime();
-        const localStore=gs();
-        const localTime=new Date(localStore.updatedAt||0).getTime();
-        if(fbTime>localTime){
-          users=data.users||users;
-          curId=data.curId||curId;
-          localStorage.setItem('sv2',JSON.stringify({users,curId,updatedAt:data.updatedAt}));
-          renderDrawer();updateHdr();renderAll();
-        }
-        setFbStatus('live');
-      } else {
-        // First time — push local data to Firebase
-        ss();
-        setFbStatus('live');
+        const localTime=new Date(gs().updatedAt||0).getTime();
+        if(fbTime>localTime)adoptCloud(data);
       }
+      setFbStatus('live');
     },err=>{console.warn('Firebase listener error',err);setFbStatus('offline');});
   }
 }
@@ -1042,8 +1086,10 @@ function clearRepFilters(tbl){
   renderReports();
 }
 
+// A pair can be scored only once it has a cost and at least one price.
+function hasNums(sh){return tcost(sh)>0&&bnet(sh)>0;}
 function getInvSortVal(sh,col){
-  const cost=tcost(sh),profit=bnet(sh)-cost,pct=Math.round((profit/cost)*100);
+  const cost=tcost(sh),profit=bnet(sh)-cost,pct=hasNums(sh)?Math.round((profit/cost)*100):-Infinity;
   switch(col){
     case'name':return(sh.name||'').toLowerCase();
     case'size':return sh.size||0;
@@ -1061,6 +1107,7 @@ function renderInv(){
   const tbody=document.getElementById('inv-tbody'),empty=document.getElementById('inv-empty'),
         wrap=document.getElementById('inv-wrap'),noRes=document.getElementById('inv-no-results');
   const inventory=inv();
+  const et=empty.querySelector('.empty-text');if(et)et.textContent=db&&!cloudReady?'Loading your inventory from the cloud…':'No inventory yet — scan a box photo or add manually';
   if(!inventory.length){wrap.style.display='none';empty.style.display='block';if(noRes)noRes.style.display='none';return;}
   empty.style.display='none';
 
@@ -1103,11 +1150,11 @@ function renderInv(){
       <td>${thumb}</td>
       <td><div class="shoe-name-cell">${sh.name}</div><div class="shoe-sub">${sh.brand} · ${sh.sku||'—'}</div></td>
       <td><span class="size-badge">US ${sh.size}</span></td>
-      <td><div style="font-size:13px;font-weight:600;">$${cost.toFixed(2)}</div><div class="shoe-sub">$${sh.retail||0} + $${sh.tax?.toFixed(2)||'0'} tax</div></td>
+      <td>${cost>0?`<div style="font-size:13px;font-weight:600;">$${cost.toFixed(2)}</div><div class="shoe-sub">$${sh.retail||0} + $${sh.tax?.toFixed(2)||'0'} tax</div>`:'<div class="shoe-sub">add cost (✏️)</div>'}</td>
       <td><span class="badge ${condClass}" style="cursor:pointer;" onclick="openCondModal(${sh.id})">${sh.cond||'DS'}</span></td>
       <td><div class="plat-prices">${Object.keys(PLATS).map(kk=>{const adj=aprice(sh,kk);const isBest=kk===k;return`<span class="plat-tag ${isBest?'best':''}"><span class="plat-key">${PLATS[kk].lbl}</span><span class="plat-val">$${adj}</span></span>`;}).join('')}</div></td>
-      <td><span class="profit-badge ${profit>=0?'profit-pos':'profit-neg'}">${profit>=0?'+':''}$${Math.round(profit)}</span></td>
-      <td style="font-weight:600;color:${pct>=0?'var(--green)':'var(--red)'};">${pct>=0?'+':''}${pct}%</td>
+      <td>${hasNums(sh)?`<span class="profit-badge ${profit>=0?'profit-pos':'profit-neg'}">${profit>=0?'+':''}$${Math.round(profit)}</span>`:'<span style="color:var(--gray5);">—</span>'}</td>
+      <td style="font-weight:600;color:${pct>=0?'var(--green)':'var(--red)'};">${hasNums(sh)?(pct>=0?'+':'')+pct+'%':'<span style="color:var(--gray5);font-weight:400;">—</span>'}</td>
       <td style="color:var(--gray6);font-size:13px;">${days}d</td>
       <td><span class="sig ${getSig(sh).cls}">${getSig(sh).lbl}</span></td>
       <td><div style="display:flex;gap:4px;flex-wrap:wrap;"><button class="btn btn-success btn-sm" onclick="openSellModal(${sh.id})">Sell</button><button class="btn btn-ghost btn-sm" onclick="openEditModal(${sh.id})">✏️</button><button class="btn btn-ghost btn-sm" onclick="openPhotoModal(${sh.id})">🖼</button><button class="btn btn-ghost btn-sm" onclick="toggleExp(${sh.id})">⋯</button><button class="btn btn-danger btn-sm" onclick="delShoe(${sh.id})">✕</button></div></td>
@@ -1127,6 +1174,7 @@ function toggleExp(id){const r=document.getElementById('exp-'+id);if(r)r.style.d
 
 function getH(sh){const r=sh.hist||sh.history||[];return r.map(p=>({dt:p.dt||p.date||'',p:p.p||p.price||0}));}
 function getSig(sh){
+  if(!hasNums(sh))return{cls:'sig-watch',lbl:'WATCH'};
   const cost=tcost(sh),pct=((bnet(sh)-cost)/cost)*100;
   const h=getH(sh),t14=h.length>=14?((h[h.length-1].p-h[h.length-14].p)/h[h.length-14].p*100):0;
   if(pct>80||t14>5)return{cls:'sig-sell',lbl:'SELL NOW'};
@@ -1136,7 +1184,7 @@ function getSig(sh){
 }
 
 function renderOpps(){
-  const sorted=[...inv()].map(sh=>{const cost=tcost(sh),profit=bnet(sh)-cost,pct=Math.round((profit/cost)*100);return{...sh,profit,pct};}).sort((a,b)=>b.pct-a.pct).slice(0,4);
+  const sorted=inv().filter(hasNums).map(sh=>{const cost=tcost(sh),profit=bnet(sh)-cost,pct=Math.round((profit/cost)*100);return{...sh,profit,pct};}).sort((a,b)=>b.pct-a.pct).slice(0,4);
   const el=document.getElementById('dash-opps');
   if(!sorted.length){el.innerHTML='<div class="empty-state" style="padding:30px 0;"><div class="empty-text">Add inventory to see opportunities</div></div>';return;}
   el.innerHTML=sorted.map(sh=>{const bp=bplat(sh);return`<div style="display:flex;justify-content:space-between;align-items:center;padding:10px 0;border-bottom:1px solid var(--gray2);">
@@ -1147,7 +1195,7 @@ function renderOpps(){
 
 function renderAlerts(){
   const alerts=[];
-  inv().forEach(sh=>{
+  inv().filter(hasNums).forEach(sh=>{
     const cost=tcost(sh),{k,net}=bplat(sh),pct=((net-cost)/cost)*100;
     const h=getH(sh),t7=h.length>=7?((h[h.length-1].p-h[h.length-7].p)/h[h.length-7].p*100):0;
     if(pct>80)alerts.push({type:'a-sell',icon:'↑',text:`<strong>${sh.name.slice(0,34)}</strong> is up ${Math.round(pct)}% — prime sell window on ${PLATS[k].name}`});
@@ -1285,7 +1333,7 @@ function refreshRecs(){document.getElementById('recs-loading').style.display='bl
 function renderRecs(){
   const empty=document.getElementById('recs-empty'),cont=document.getElementById('recs-container'),inventory=inv();
   if(!inventory.length){empty.style.display='block';cont.innerHTML='';return;}empty.style.display='none';
-  const scored=inventory.map(sh=>{
+  const scored=inventory.filter(hasNums).map(sh=>{
     const cost=tcost(sh),net=bnet(sh),profit=net-cost,pct=(profit/cost)*100,bp=bplat(sh),h=getH(sh),days=hdays(sh);
     const t14=h.length>=14?((h[h.length-1].p-h[h.length-14].p)/h[h.length-14].p*100):0;
     const t30=h.length>=30?((h[h.length-1].p-h[h.length-30].p)/h[h.length-30].p*100):0;
@@ -1535,6 +1583,92 @@ function importData(){
     document.getElementById('import-confirm').style.display='block';
     setTimeout(()=>{closeModal('sync-modal');location.reload();},1500);
   }catch(e){document.getElementById('import-error').style.display='block';}
+}
+
+// ── IMPORT CSV ────────────────────────────────────────────────────────────────
+// Adds pairs from a CSV file picked on this device. Nothing is built into this file, so no
+// inventory sits in the public repo. Columns are found by their header names, in any order:
+// Name (or Shoe), Brand, SKU (or Style code), Size, Colorway, Condition, Retail at release (or Retail),
+// Tax (or Denver tax 8.81%), Cost (used when there is no Retail), Release date (or Purchase date), Notes.
+// Pairs already in the collection (same SKU and size, counted pair by pair) are skipped,
+// so importing the same file twice adds nothing twice. Prices are left blank.
+function parseCSV(text){
+  text=String(text||'').replace(/^\uFEFF/,'');
+  const rows=[];let row=[],f='',q=false;
+  for(let i=0;i<text.length;i++){
+    const c=text[i];
+    if(q){
+      if(c==='"'){if(text[i+1]==='"'){f+='"';i++;}else q=false;}
+      else f+=c;
+    }else if(c==='"')q=true;
+    else if(c===','){row.push(f);f='';}
+    else if(c==='\n'||c==='\r'){
+      if(c==='\r'&&text[i+1]==='\n')i++;
+      row.push(f);f='';if(row.some(x=>x.trim()!==''))rows.push(row);row=[];
+    }else f+=c;
+  }
+  row.push(f);if(row.some(x=>x.trim()!==''))rows.push(row);
+  return rows;
+}
+function csvNum(v){const n=parseFloat(String(v||'').replace(/[$,\s]/g,''));return isFinite(n)?n:0;}
+function csvDate(v){
+  v=String(v||'').trim();if(!v)return'';
+  let m=v.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);if(m)return m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0');
+  m=v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if(m){let y=m[3];if(y.length===2)y=(Number(y)>50?'19':'20')+y;return y+'-'+m[1].padStart(2,'0')+'-'+m[2].padStart(2,'0');}
+  return'';
+}
+function csvPairs(text){
+  const rows=parseCSV(text);if(rows.length<2)return null;
+  const hk=rows[0].map(h=>String(h).toLowerCase().replace(/[^a-z0-9]/g,''));
+  const col=(...names)=>{for(const n of names){const i=hk.indexOf(n);if(i>=0)return i;}for(const n of names){const i=hk.findIndex(h=>h.startsWith(n));if(i>=0)return i;}return -1;};
+  const C={name:col('name','shoe','item','product'),brand:col('brand'),sku:col('sku','stylecode','style'),size:col('size'),
+    colorway:col('colorway','color'),cond:col('condition','cond'),retail:col('retailatrelease','retail'),
+    tax:col('denvertax','tax','salestax'),cost:col('totalcost','cost'),pDate:col('releasedate','purchasedate','date'),notes:col('notes')};
+  if(C.name<0)return null;
+  const g=(r,k)=>C[k]>=0?String(r[C[k]]==null?'':r[C[k]]).trim():'';
+  const conds=Object.keys(COND_M);
+  return rows.slice(1).map(r=>{
+    const name=g(r,'name');if(!name)return null;
+    let retail=csvNum(g(r,'retail')),tax=csvNum(g(r,'tax'));
+    if(!retail&&!tax&&csvNum(g(r,'cost')))retail=csvNum(g(r,'cost'));
+    const cw=g(r,'colorway')||((name.match(/\(([^()]*)\)\s*$/)||[])[1]||'');
+    const cond=g(r,'cond');
+    return{name,brand:g(r,'brand'),sku:g(r,'sku'),colorway:cw,size:csvNum(g(r,'size')),
+      cond:conds.includes(cond)?cond:'DS',retail,tax,pDate:csvDate(g(r,'pDate')),notes:g(r,'notes')};
+  }).filter(Boolean);
+}
+function pickCSV(){
+  if(!cu()){alert('Pick a collection first.');return;}
+  if(db&&!cloudReady){alert('Still loading your inventory from the cloud. Wait until the top says "synced", then press Import CSV again.');return;}
+  const el=document.getElementById('csv-file');el.value='';el.click();
+}
+function importCSVFile(input){
+  const file=input.files&&input.files[0];if(!file)return;
+  const rd=new FileReader();
+  rd.onload=()=>importCSVText(String(rd.result||''),file.name);
+  rd.onerror=()=>alert('Could not read '+file.name+'.');
+  rd.readAsText(file);
+}
+function importCSVText(text,fname){
+  const u=cu();if(!u){alert('Pick a collection first.');return;}
+  if(db&&!cloudReady){alert('Still loading your inventory from the cloud. Wait until the top says "synced", then press Import CSV again.');return;}
+  const list=csvPairs(text);
+  if(!list||!list.length){alert(fname+' has no pairs SoleVault can read. It needs a header row with at least a Name column.');return;}
+  if(!u.inventory)u.inventory=[];
+  const have={};u.inventory.forEach(sh=>{const k=pairKey(sh);have[k]=(have[k]||0)+1;});
+  const toAdd=list.filter(p=>{const k=pairKey(p);if(have[k]>0){have[k]--;return false;}return true;});
+  const skipped=list.length-toAdd.length,starters=u.inventory.filter(isStarter);
+  if(!toAdd.length&&!starters.length){alert('All '+list.length+' pairs in '+fname+' are already in '+u.name+'.');return;}
+  if(toAdd.length&&!confirm('Add '+toAdd.length+' pairs from '+fname+' to "'+u.name+'"?'+(skipped?' '+skipped+' are already here and will be skipped.':'')+' Prices are left blank.'))return;
+  let dropStarters=false;
+  if(starters.length)dropStarters=confirm('Also remove the '+starters.length+' starter pairs the app added on its own?\n\n'+starters.map(s=>s.name+' (size '+s.size+')').join('\n'));
+  if(!toAdd.length&&!dropStarters)return;
+  const base=Date.now();
+  toAdd.forEach((p,i)=>{u.inventory.push({id:base+i,name:p.name,sku:p.sku,colorway:p.colorway,size:p.size,cond:p.cond,brand:p.brand,retail:p.retail||0,tax:p.tax||0,pDate:p.pDate||'',loc:'',notes:p.notes,photo:'',prices:{stockx:0,goat:0,flightclub:0,ebay:0},hist:[],src:'csv:'+fname});});
+  if(dropStarters)u.inventory=u.inventory.filter(sh=>!isStarter(sh));
+  ss();renderDrawer();renderAll();nav('inventory');
+  alert('Added '+toAdd.length+' pairs'+(dropStarters?' and removed '+starters.length+' starter pairs':'')+'. Pairs whose notes start with CHECK or Unconfirmed need a look at the box.');
 }
 
 initApp();
